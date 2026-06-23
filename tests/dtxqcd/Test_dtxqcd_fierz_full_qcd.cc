@@ -20,7 +20,12 @@
 //
 // Env knobs: LAMBDA, MASS, CSW, BETA, MDSTEPS, TRAJL, N_THERM, N_PROD,
 //   FIERZ_AVG_N_NOISE, FIERZ_AVG_MEAS_STRIDE, CFG_DIR, PASS_TOL,
-//   SKIP_QCD=1 (skip phase 2 for a DTXQCD-only run).
+//   SKIP_QCD=1 (skip phase 2 for a DTXQCD-only run),
+//   NF_STRANGE=N (default 0) adds N spectator Nf=1 Wilson rational pseudo-
+//     fermions on both phases (Nf=2+1 = production action layout).  Same
+//     fermion operator as the light when MASS_STRANGE == MASS.
+//   MASS_STRANGE=m  (default = MASS) — strange quark mass.  Differs from
+//     MASS triggers a separate Dirac operator.
 
 #include "Test_dtxqcd_2pt_utils.h"
 #include "Test_dtxqcd_fierz_check_utils.h"
@@ -117,6 +122,8 @@ int main(int argc, char **argv) {
   int n_prod_run   = 200;
   int meas_skip_run = 10;
   bool skip_qcd    = false;
+  int  nf_strange  = 0;
+  RealD mass_strange_run = 0.0;  // sentinel: 0.0 => use mass_run
   std::string cfg_dir = "fierz_full_qcd";
 
   if (const char *v = std::getenv("LAMBDA");    v && *v) lambda_run = std::atof(v);
@@ -130,6 +137,9 @@ int main(int argc, char **argv) {
   if (const char *v = std::getenv("MEAS_SKIP"); v && *v) meas_skip_run = std::atoi(v);
   if (const char *v = std::getenv("CFG_DIR");   v && *v) cfg_dir = v;
   if (const char *v = std::getenv("SKIP_QCD");  v && *v) skip_qcd = (std::atoi(v) != 0);
+  if (const char *v = std::getenv("NF_STRANGE"); v && *v) nf_strange = std::atoi(v);
+  if (const char *v = std::getenv("MASS_STRANGE"); v && *v) mass_strange_run = std::atof(v);
+  RealD mass_strange = (mass_strange_run == 0.0) ? mass_run : mass_strange_run;
 
   setenv("USE_FULL_PF", "1", 1);  // gauge evolves via WilsonGaugeAction
 
@@ -139,6 +149,10 @@ int main(int argc, char **argv) {
             << " beta=" << beta_run
             << " MDsteps=" << mdsteps << " trajL=" << trajL
             << " N_THERM=" << n_therm_run << " N_PROD=" << n_prod_run
+            << " Nf=2+" << nf_strange
+            << (nf_strange ? std::string(" (m_strange=") +
+                             std::to_string(mass_strange) + ")"
+                           : std::string(""))
             << " cfg_dir=" << cfg_dir << std::endl;
 
   // ---- shared lattice geometry ----
@@ -223,6 +237,27 @@ int main(int argc, char **argv) {
       PF_rhmc2.reset(new OneFlavourRationalPseudoFermionAction<WilsonImplR>(*Dw, rp));
     }
 
+    // Spectator Nf=1 strange (production layout).  Same operator as light
+    // when mass_strange == mass_run; otherwise build a separate Dw_strange.
+    std::unique_ptr<WilsonFermion<WilsonImplR>>  Dw_plain_strange;
+    std::unique_ptr<WCF>                          Dw_clover_strange;
+    FermionOperator<WilsonImplR>                 *Dw_strange = Dw;
+    if (nf_strange >= 1 && mass_strange != mass_run) {
+      if (csw_run == 0.0) {
+        Dw_plain_strange.reset(new WilsonFermion<WilsonImplR>(U, Grid, RBGrid, mass_strange, ip));
+        Dw_strange = Dw_plain_strange.get();
+      } else {
+        Dw_clover_strange.reset(new WCF(U, Grid, RBGrid, mass_strange, csw_run, csw_run,
+                                        WilsonAnisotropyCoefficients(), ip));
+        Dw_strange = Dw_clover_strange.get();
+      }
+    }
+    std::vector<std::unique_ptr<OneFlavourRationalPseudoFermionAction<WilsonImplR>>> PF_strange;
+    for (int s = 0; s < nf_strange; ++s) {
+      PF_strange.emplace_back(
+          new OneFlavourRationalPseudoFermionAction<WilsonImplR>(*Dw_strange, rp));
+    }
+
     typedef Representations<EmptyRep<LatticeGaugeField>> Reps;
     ActionLevel<LatticeGaugeField, Reps> L1(1);
     if (qcd_use_hmc) {
@@ -231,6 +266,7 @@ int main(int argc, char **argv) {
       L1.push_back(PF_rhmc1.get());
       L1.push_back(PF_rhmc2.get());
     }
+    for (auto &p : PF_strange) L1.push_back(p.get());
     ActionLevel<LatticeGaugeField, Reps> L2(2);
     L2.push_back(&GaugeAction);
     ActionSet<LatticeGaugeField, Reps> Aset;
@@ -303,9 +339,40 @@ int main(int argc, char **argv) {
     DTXQCDWilsonCloverRationalFullAction
         PF_full(Grid, RBGrid, mass_run, rp, csw_run);
 
+    // Spectator Nf=1 strange via the DTXQCDQCDActionAdapter pattern (same
+    // structure production uses).  Builds its own Dirac op on a dummy
+    // gauge holder; each S/deriv re-imports the composite's gauge slot.
+    typedef WilsonCloverFermion<WilsonImplR, CloverHelpers<WilsonImplR>> WCF;
+    LatticeGaugeField U_strange_holder(&Grid);
+    SU<Nc>::ColdConfiguration(U_strange_holder);
+    std::unique_ptr<WilsonFermion<WilsonImplR>> Dw_strange_plain;
+    std::unique_ptr<WCF>                         Dw_strange_clover;
+    FermionOperator<WilsonImplR>                *Dw_strange_dtx = nullptr;
+    if (nf_strange >= 1) {
+      if (csw_run == 0.0) {
+        Dw_strange_plain.reset(new WilsonFermion<WilsonImplR>(
+            U_strange_holder, Grid, RBGrid, mass_strange, ip));
+        Dw_strange_dtx = Dw_strange_plain.get();
+      } else {
+        Dw_strange_clover.reset(new WCF(
+            U_strange_holder, Grid, RBGrid, mass_strange, csw_run, csw_run,
+            WilsonAnisotropyCoefficients(), ip));
+        Dw_strange_dtx = Dw_strange_clover.get();
+      }
+    }
+    std::vector<std::unique_ptr<OneFlavourRationalPseudoFermionAction<WilsonImplR>>> PF_strange_dtx;
+    std::vector<std::unique_ptr<DTXQCDQCDActionAdapter>> PF_strange_adapt;
+    for (int s = 0; s < nf_strange; ++s) {
+      PF_strange_dtx.emplace_back(
+          new OneFlavourRationalPseudoFermionAction<WilsonImplR>(*Dw_strange_dtx, rp));
+      PF_strange_adapt.emplace_back(
+          new DTXQCDQCDActionAdapter(*PF_strange_dtx.back()));
+    }
+
     typedef Representations<EmptyRep<DTXQCDField>> Reps;
     ActionLevel<DTXQCDField, Reps> L1(1);
     L1.push_back(&PF_full);
+    for (auto &a : PF_strange_adapt) L1.push_back(a.get());
     L1.push_back(&AuxAction);
     ActionLevel<DTXQCDField, Reps> L2(2);
     L2.push_back(&GaugeAction);
