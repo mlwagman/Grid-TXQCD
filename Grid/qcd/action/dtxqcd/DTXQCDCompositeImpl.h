@@ -257,6 +257,13 @@ class DTXQCDCompositeImpl {
       }
       // d, n already complex-symm from generation; no re-projection needed.
     }
+    // DTXQCD_FREEZE_AUX: hold every aux field fixed during HMC by killing its
+    // conjugate momentum.  Combined with ZERO_ALL_AUX=1 (aux==0 at init) this
+    // freezes aux==0 throughout -> M48 = doubled D_WC -> the HMC is pure Nf=2
+    // QCD expressed through the doubled operator (isolates the doubled-operator
+    // structure/force from all aux dynamics).  Default off => byte-identical.
+    static const bool freeze_aux = [](){ const char*e=std::getenv("DTXQCD_FREEZE_AUX"); return e&&std::atoi(e)!=0; }();
+    if (freeze_aux) { P.sigma=Zero(); P.pi=Zero(); P.d=Zero(); P.n=Zero(); P.s=Zero(); P.p=Zero(); }
   }
 
   static inline Field projectForce(Field &Fforce) {
@@ -290,6 +297,11 @@ class DTXQCDCompositeImpl {
       DtxqcdComplexSymmetricCFInPlace(out.d);
       DtxqcdComplexSymmetricCFInPlace(out.n);
     }
+    // DTXQCD_FREEZE_AUX: zero the aux force components so update_P never kicks
+    // the (zeroed) aux momenta -> aux stays frozen at its init value (see
+    // generate_momenta).  Default off => byte-identical to the dynamic-aux path.
+    static const bool freeze_aux = [](){ const char*e=std::getenv("DTXQCD_FREEZE_AUX"); return e&&std::atoi(e)!=0; }();
+    if (freeze_aux) { out.sigma=Zero(); out.pi=Zero(); out.d=Zero(); out.n=Zero(); out.s=Zero(); out.p=Zero(); }
     return out;
   }
 
@@ -411,7 +423,19 @@ class DTXQCDCompositeImpl {
   // and s, giving ⟨s⟩ = Σ/λ² (factor N_F=2 too small) and ⟨Trσ⟩ = N_F·N_C·Σ/λ²
   // (factor N_C=3 too large).  Corrected here.
   static inline void FillAuxFields(GridParallelRNG &pRNG, Field &U,
-                                    RealD lambda, RealD Sigma = 0.0) {
+                                    RealD lambda, RealD Sigma = 0.0,
+                                    bool with_fluct = true) {
+    // with_fluct=false -> MEAN-ONLY aux: zero the Gaussian fluctuations and keep
+    // only the saddle shift below.  Used by the AUX_INIT_AUTO condensate solve:
+    // the self-consistent saddle is a MEAN-FIELD quantity (the fluctuations
+    // average out of the SD condition), and at small lambda the full-variance
+    // (width 1/lambda) fluctuations drive M48 near-singular so the Tr M^-1 CG
+    // stalls.  Cold (Sigma=0, no fluct) is just the well-conditioned Wilson-
+    // clover operator -- the proper mean-field starting point for Picard-0.
+    if (!with_fluct) {
+      U.sigma = Zero(); U.pi = Zero(); U.d = Zero();
+      U.n = Zero(); U.s = Zero(); U.p = Zero();
+    } else {
     RealD lambda_var = lambda;
     if (const char *e = std::getenv("AUX_FLUCT_LAMBDA"); e && *e) {
       lambda_var = std::atof(e);
@@ -445,6 +469,7 @@ class DTXQCDCompositeImpl {
       }
       // d, n already truly complex-symm from generation.
     }
+    }  // end if (with_fluct)
 
     if (Sigma != 0.0) {
       // σ per-entry shift = Σ/(N_C λ²)  → ⟨Trσ⟩ = N_F · Σ/λ²

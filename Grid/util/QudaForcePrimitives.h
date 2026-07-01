@@ -493,6 +493,137 @@ inline void computeCloverSigmaForceWithSchurFields(
 }
 
 // ----------------------------------------------------------------------------
+// computeCloverSigmaOprodWithSchurFields  (Phase H.1 candidate-(c) variant C-b)
+// ----------------------------------------------------------------------------
+// Same Schur-input contract as computeCloverSigmaForceWithSchurFields but
+// STOPS after computeCloverSigmaOprod — does NOT call cloverDerivative or
+// updateMomentum.  Returns the raw σ-Oprod tensor (6 ColourMatrix per site,
+// indexed by μν lex with μ<ν) as a host buffer, which the caller folds via
+// Grid's Cmunu chain (preserves per-block CS asymmetry that QUDA's internal
+// Cmunu would lock in).  Cost vs the force sibling: skips cloverDerivative
+// kernel + updateMomentum, adds a D2H of oprod_size = 6·V·18·8 bytes.
+//
+// Caller supplies the output buffer h_oprod, sized V·6·18 doubles in MILC
+// EO order (parity_major, then mn=0..5, then 18 doubles per ColourMatrix).
+// Subsequent EO→lex permute and pokeSite into LatticeColourMatrix happens
+// in the DTXQCD primitive — kept here as raw-buffer interface to mirror the
+// existing wrappers' style.
+inline void computeCloverSigmaOprodWithSchurFields(
+    double *h_oprod,                       // OUT: V·6·18 doubles, MILC EO order
+    void **h_x_par, void **h_p_par,
+    void **h_x_other, void **h_p_other,
+    int nvector,
+    const std::vector<double> &coeff,
+    double ck, double dt,
+    double sigma_trace_coeff,
+    QudaGaugeParam *gauge_param,
+    QudaInvertParam *inv_param)
+{
+  using namespace ::quda;
+  if (!::gaugePrecise) errorQuda("No resident gauge field");
+  if (!::cloverPrecise) errorQuda("No resident clover field");
+  if (inv_param->matpc_type != QUDA_MATPC_EVEN_EVEN_ASYMMETRIC &&
+      inv_param->matpc_type != QUDA_MATPC_ODD_ODD_ASYMMETRIC) {
+    errorQuda("MatPC type %d not supported", inv_param->matpc_type);
+  }
+
+  // Build a CPU-side TENSOR_GEOMETRY GaugeField pointing at the user buffer.
+  // Pattern mirrors the force sibling at line 394-403: bare constructor with
+  // host-pointer arg sets internal bookkeeping for QUDA_REFERENCE_FIELD_CREATE
+  // implicitly; do NOT mutate `create` or `field` after the constructor —
+  // doing so clobbers QUDA's host-pointer bookkeeping and causes a buffer
+  // overrun that corrupts adjacent heap allocations at V≥8⁴.
+  // (Original Phase H.1 commit `6b08a6b0` had these explicit mutations, which
+  // passed 4⁴ FD by chance but corrupted aux force lattices at 8⁴+.)
+  GaugeFieldParam cpuOprodParam(*gauge_param, /*h_gauge=*/h_oprod,
+                                 QUDA_GENERAL_LINKS);
+  cpuOprodParam.location    = QUDA_CPU_FIELD_LOCATION;
+  cpuOprodParam.geometry    = QUDA_TENSOR_GEOMETRY;
+  cpuOprodParam.reconstruct = QUDA_RECONSTRUCT_NO;
+  GaugeField cpuOprod(cpuOprodParam);
+
+  // Device oprod accumulator (TENSOR_GEOMETRY, RECONSTRUCT_NO).  Mirrors the
+  // force sibling's device-mom pattern (line 397-403): mutate from cpuParam
+  // copy, set ZERO_FIELD_CREATE + back-reference for the sister.
+  GaugeFieldParam devOprodParam(cpuOprodParam);
+  devOprodParam.location = QUDA_CUDA_FIELD_LOCATION;
+  devOprodParam.create   = QUDA_ZERO_FIELD_CREATE;
+  devOprodParam.field    = &cpuOprod;
+  devOprodParam.setPrecision(gauge_param->cuda_prec, true);
+  GaugeField oprod(devOprodParam);
+
+  // Fermion params — mirror the force sibling (line 405-409) exactly, using
+  // cpuOprodParam.x for lattice dimensions.  No separate fParam_for_dim
+  // (which was an extra GaugeFieldParam whose destruction touched the host
+  // pointer bookkeeping at V≥8⁴).
+  ColorSpinorParam qParam(nullptr, *inv_param, cpuOprodParam.x, false,
+                          QUDA_CUDA_FIELD_LOCATION);
+  qParam.setPrecision(devOprodParam.Precision(), devOprodParam.Precision(), true);
+  qParam.create     = QUDA_NULL_FIELD_CREATE;
+  qParam.gammaBasis = QUDA_UKQCD_GAMMA_BASIS;
+
+  std::vector<ColorSpinorField> x(nvector), p(nvector);
+  std::vector<array<double, 2>>  ferm_epsilon(nvector);
+
+  QudaParity parity =
+      inv_param->matpc_type == QUDA_MATPC_EVEN_EVEN_ASYMMETRIC
+          ? QUDA_EVEN_PARITY
+          : QUDA_ODD_PARITY;
+  QudaParity other_parity = static_cast<QudaParity>(1 - parity);
+
+  for (int i = 0; i < nvector; i++) {
+    x[i] = ColorSpinorField(qParam);
+    p[i] = ColorSpinorField(qParam);
+    {
+      ColorSpinorParam cp(h_x_par[i], *inv_param, cpuOprodParam.x,
+                          /*pc=*/true, inv_param->input_location);
+      ColorSpinorField cf(cp);
+      x[i][parity] = cf;
+    }
+    {
+      ColorSpinorParam cp(h_x_other[i], *inv_param, cpuOprodParam.x,
+                          /*pc=*/true, inv_param->input_location);
+      ColorSpinorField cf(cp);
+      x[i][other_parity] = cf;
+    }
+    {
+      ColorSpinorParam cp(h_p_par[i], *inv_param, cpuOprodParam.x,
+                          /*pc=*/true, inv_param->input_location);
+      ColorSpinorField cf(cp);
+      p[i][parity] = cf;
+    }
+    {
+      ColorSpinorParam cp(h_p_other[i], *inv_param, cpuOprodParam.x,
+                          /*pc=*/true, inv_param->input_location);
+      ColorSpinorField cf(cp);
+      p[i][other_parity] = cf;
+    }
+    // Same ferm_epsilon as the force sibling — uniform on both parities since
+    // Schur-completed off-parity fields already include κ scaling from the
+    // Wilson hop.
+    ferm_epsilon[i] = {2.0 * ck * coeff[i] * dt,
+                        2.0 * ck * coeff[i] * dt};
+  }
+
+  vector_ref<const ColorSpinorField> x_const(x);
+  vector_ref<const ColorSpinorField> p_const(p);
+
+  if (sigma_trace_coeff != 0.0) {
+    computeCloverSigmaTrace(oprod, *::cloverPrecise, sigma_trace_coeff,
+                            other_parity);
+  }
+
+  computeCloverSigmaOprod(oprod,
+                          inv_param->dagger == QUDA_DAG_YES ? p_const : x_const,
+                          inv_param->dagger == QUDA_DAG_YES ? x_const : p_const,
+                          ferm_epsilon);
+
+  // D2H: copy oprod into the user buffer.  Caller permutes EO→lex and
+  // pokeSite into LatticeColourMatrix[6].
+  cpuOprod.copy(oprod);
+}
+
+// ----------------------------------------------------------------------------
 // computeCloverWilsonForceWithSchurFields
 // ----------------------------------------------------------------------------
 // Wilson-hop-only force routine: same input contract as the σ-piece sibling
