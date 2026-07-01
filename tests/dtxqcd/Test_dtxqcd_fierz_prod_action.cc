@@ -111,6 +111,8 @@ int main(int argc, char **argv) {
   bool skip_qcd    = false;
   bool skip_noneo  = false;
   bool skip_eo     = false;
+  int  nf_strange  = 0;
+  RealD mass_strange_run = 0.0;   // 0 => same as mass_run
   std::string cfg_dir = "fierz_prod_action";
 
   if (const char *v = std::getenv("LAMBDA");      v && *v) lambda_run = std::atof(v);
@@ -129,6 +131,9 @@ int main(int argc, char **argv) {
   if (const char *v = std::getenv("SKIP_QCD");    v && *v) skip_qcd   = (std::atoi(v) != 0);
   if (const char *v = std::getenv("SKIP_NONEO");  v && *v) skip_noneo = (std::atoi(v) != 0);
   if (const char *v = std::getenv("SKIP_EO");     v && *v) skip_eo    = (std::atoi(v) != 0);
+  if (const char *v = std::getenv("NF_STRANGE");  v && *v) nf_strange = std::atoi(v);
+  if (const char *v = std::getenv("MASS_STRANGE"); v && *v) mass_strange_run = std::atof(v);
+  RealD mass_strange = (mass_strange_run == 0.0) ? mass_run : mass_strange_run;
 
   // Production-grade DTXQCD requires Remez autoscale from the start at this
   // mass / csw — without it the rational bracket misses the M48 spectrum
@@ -142,6 +147,9 @@ int main(int argc, char **argv) {
             << " stout=" << stout_n << "x ρ=" << stout_rho
             << " MDS=" << mdsteps << " trajL=" << trajL
             << " N_THERM=" << n_therm_run << " N_PROD=" << n_prod_run
+            << " Nf=2+" << nf_strange
+            << (nf_strange ? std::string(" (m_s=") + std::to_string(mass_strange) + ")"
+                           : std::string(""))
             << std::endl;
 
   Coordinate latt_default(std::vector<int>{4, 4, 4, 4});
@@ -234,6 +242,23 @@ int main(int argc, char **argv) {
       PF_rhmc2->is_smeared = true;
     }
 
+    // Spectator Nf=1 strange (production layout).  Same Dw as light when
+    // mass_strange == mass_run; else a separate Wilson-Clover op.
+    typedef WilsonCloverFermion<WilsonImplR, CloverHelpers<WilsonImplR>> WCF;
+    std::unique_ptr<WCF> Dw_strange_own;
+    FermionOperator<WilsonImplR> *Dw_strange = &Dw;
+    if (nf_strange >= 1 && mass_strange != mass_run) {
+      Dw_strange_own.reset(new WCF(U, Grid, RBGrid, mass_strange, csw_run, csw_run,
+                                   WilsonAnisotropyCoefficients(), ip));
+      Dw_strange = Dw_strange_own.get();
+    }
+    std::vector<std::unique_ptr<OneFlavourRationalPseudoFermionAction<WilsonImplR>>> PF_strange;
+    for (int s = 0; s < nf_strange; ++s) {
+      PF_strange.emplace_back(
+          new OneFlavourRationalPseudoFermionAction<WilsonImplR>(*Dw_strange, rp));
+      PF_strange.back()->is_smeared = true;   // strange also sees smeared U
+    }
+
     typedef Representations<EmptyRep<LatticeGaugeField>> Reps;
     ActionLevel<LatticeGaugeField, Reps> L1(1);
     if (qcd_use_hmc) {
@@ -242,6 +267,7 @@ int main(int argc, char **argv) {
       L1.push_back(PF_rhmc1.get());
       L1.push_back(PF_rhmc2.get());
     }
+    for (auto &p : PF_strange) L1.push_back(p.get());
     ActionLevel<LatticeGaugeField, Reps> L2(2);
     L2.push_back(&GaugeAction);
     ActionSet<LatticeGaugeField, Reps> Aset;
@@ -329,6 +355,29 @@ int main(int argc, char **argv) {
     DTXQCDWilsonCloverRationalFullAction PF_full(Grid, RBGrid, mass_run, rp, csw_run);
     DTXQCDWilsonCloverRationalEOAction   PF_eo  (Grid, RBGrid, mass_run, rp, csw_run);
 
+    // Spectator Nf=1 strange via DTXQCDQCDActionAdapter (routes S/deriv
+    // through composite gauge slot, zeros aux force slots).  Dw_strange is
+    // built on a dummy gauge holder; each S/deriv re-imports the current U.U.
+    typedef WilsonCloverFermion<WilsonImplR, CloverHelpers<WilsonImplR>> WCF;
+    LatticeGaugeField U_strange_holder(&Grid);
+    SU<Nc>::ColdConfiguration(U_strange_holder);
+    std::unique_ptr<WCF> Dw_strange;
+    if (nf_strange >= 1) {
+      Dw_strange.reset(new WCF(U_strange_holder, Grid, RBGrid, mass_strange,
+                               csw_run, csw_run,
+                               WilsonAnisotropyCoefficients(), ip));
+    }
+    std::vector<std::unique_ptr<OneFlavourRationalPseudoFermionAction<WilsonImplR>>> PF_strange_pf;
+    std::vector<std::unique_ptr<DTXQCDQCDActionAdapter>> PF_strange_adapt;
+    for (int s = 0; s < nf_strange; ++s) {
+      PF_strange_pf.emplace_back(
+          new OneFlavourRationalPseudoFermionAction<WilsonImplR>(*Dw_strange, rp));
+      PF_strange_pf.back()->is_smeared = true;
+      PF_strange_adapt.emplace_back(
+          new DTXQCDQCDActionAdapter(*PF_strange_pf.back()));
+      PF_strange_adapt.back()->is_smeared = true;
+    }
+
     typedef Representations<EmptyRep<DTXQCDField>> Reps;
     ActionLevel<DTXQCDField, Reps> L1(1);
     if (use_full_pf) {
@@ -337,6 +386,7 @@ int main(int argc, char **argv) {
       L1.push_back(&PF_eo);
       L1.push_back(&LogDet);
     }
+    for (auto &a : PF_strange_adapt) L1.push_back(a.get());
     L1.push_back(&AuxAction);
     ActionLevel<DTXQCDField, Reps> L2(2);
     L2.push_back(&GaugeAction);
